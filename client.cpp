@@ -63,22 +63,65 @@ static int32_t write_all(int fd, const uint8_t *buf, size_t n)
 
 static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len)
 {
+    if (len == 0)
+    {
+        return;
+    }
     buf.insert(buf.end(), data, data + len);
 }
 
 const size_t k_max_msg = 32 << 20; // 32 MiB
-
-static int32_t send_req(int fd, const uint8_t *text, size_t len)
+const size_t k_max_args = 1024;
+enum
 {
-    if (len > k_max_msg)
+    RES_OK = 0,
+    RES_ERR = 1,
+    RES_NX = 2,
+};
+
+static int32_t send_req(int fd, const std::vector<std::string> &cmd)
+{
+    if (cmd.size() > k_max_args)
     {
+        msg("too many arguments");
         return -1;
     }
 
+    std::vector<uint8_t> body;
+    uint32_t nstr = (uint32_t)cmd.size();
+    buf_append(body, (const uint8_t *)&nstr, 4);
+    for (const std::string &arg : cmd)
+    {
+        if (body.size() > k_max_msg - 4 || arg.size() > k_max_msg - body.size() - 4)
+        {
+            msg("request too large");
+            return -1;
+        }
+        uint32_t len = (uint32_t)arg.size();
+        buf_append(body, (const uint8_t *)&len, 4);
+        buf_append(body, (const uint8_t *)arg.data(), arg.size());
+    }
+
+    uint32_t len = (uint32_t)body.size();
     std::vector<uint8_t> wbuf;
     buf_append(wbuf, (const uint8_t *)&len, 4);
-    buf_append(wbuf, text, len);
+    buf_append(wbuf, body.data(), body.size());
     return write_all(fd, wbuf.data(), wbuf.size());
+}
+
+static const char *status_name(uint32_t status)
+{
+    switch (status)
+    {
+    case RES_OK:
+        return "OK";
+    case RES_ERR:
+        return "ERR";
+    case RES_NX:
+        return "NX";
+    default:
+        return "unknown";
+    }
 }
 
 static int32_t read_res(int fd)
@@ -102,9 +145,9 @@ static int32_t read_res(int fd)
 
     uint32_t len = 0;
     memcpy(&len, rbuf.data(), 4);
-    if (len > k_max_msg)
+    if (len < 4 || len > k_max_msg)
     {
-        msg("too long");
+        msg("invalid response length");
         return -1;
     }
 
@@ -116,7 +159,11 @@ static int32_t read_res(int fd)
         return err;
     }
 
-    printf("len:%u data:%.*s\n", len, len < 100 ? len : 100, &rbuf[4]);
+    uint32_t status = 0;
+    memcpy(&status, &rbuf[4], 4);
+    uint32_t data_len = len - 4;
+    printf("status:%u (%s) data:%.*s\n",
+           status, status_name(status), data_len < 100 ? (int)data_len : 100, rbuf.data() + 8);
     return 0;
 }
 
@@ -140,36 +187,37 @@ int main()
         die("connect");
     }
 
-    // sending messages
-    std::vector<std::string> msg_list = {
-        "hello1",
-        "hello2",
-        "hello3",
-        // a large message requires multiple event loop iterations
-        std::string(k_max_msg, 'z'),
-        "hello5",
-
+    // send pipelined key-value commands
+    std::vector<std::vector<std::string>> query_list = {
+        {"set", "greeting", "hello"},
+        {"get", "greeting"},
+        {"del", "greeting"},
+        {"get", "greeting"},
+        {"unknown"},
     };
 
-    for (const std::string &s : msg_list)
+    int exit_code = 0;
+    for (const std::vector<std::string> &cmd : query_list)
     {
-        int32_t err = send_req(fd, (uint8_t *)s.data(), s.size());
+        int32_t err = send_req(fd, cmd);
         if (err)
         {
+            exit_code = 1;
             goto L_DONE;
         }
     }
 
-    for (size_t i = 0; i < msg_list.size(); ++i)
+    for (size_t i = 0; i < query_list.size(); ++i)
     {
         int32_t err = read_res(fd);
         if (err)
         {
+            exit_code = 1;
             goto L_DONE;
         }
     }
 
 L_DONE:
     close(fd);
-    return 0;
+    return exit_code;
 }
